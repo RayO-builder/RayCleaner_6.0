@@ -12,7 +12,7 @@
 
 <img src="imagens/analise.png" width="230" alt="RayCleaner analisando o computador">
 <img src="imagens/limpando.png" width="230" alt="Limpeza em andamento no tema azul">
-<img src="imagens/concluido.png" width="230" alt="Limpeza concluída">
+<img src="imagens/concluido.png" width="230" alt="Limpeza concluída no tema vermelho">
 
 </div>
 
