@@ -1,7 +1,8 @@
 """Círculo colorido, logo, lupa e efeitos do topo da janela."""
 
 import asyncio
-from contextlib import suppress
+from contextlib import contextmanager, suppress
+import ctypes
 import math
 import random
 import time
@@ -12,7 +13,7 @@ import flet.canvas as cv
 from limpador import formatar_tamanho
 from temas import Estilo, misturar
 
-LARGURA, ALTURA = 422, 216
+LARGURA, ALTURA = 484, 222
 CX, CY, RAIO = LARGURA / 2, 109, 99
 TRACO = 9
 FENDA = 0.032  # radianos entre fatias
@@ -21,8 +22,23 @@ LOGO = 80
 LENTE = 46
 ZOOM = 1.9
 RESPIROS_POR_SEGUNDO = 12
+QUADRO = 1 / 60
+DESCANSO = 20  # segundos sem uso até a logo parar de respirar
+DESTAQUE = 0.3  # segundos para uma fatia crescer e as outras apagarem
 
 ANALISANDO, PRONTO, LIMPANDO, FEITO = range(4)
+
+
+@contextmanager
+def _relogio_preciso():
+    """O relógio padrão do Windows anda de 15 em 15 ms e limitaria a animação
+    a uns 32 quadros por segundo. Só fica ligado enquanto algo se move."""
+    winmm = ctypes.windll.winmm
+    winmm.timeBeginPeriod(1)
+    try:
+        yield
+    finally:
+        winmm.timeEndPeriod(1)
 
 
 def dividir(valores: list[int]) -> list[float]:
@@ -33,6 +49,11 @@ def dividir(valores: list[int]) -> list[float]:
     partes = [max(FATIA_MINIMA, v / total) if v > 0 else 0.0 for v in valores]
     soma = sum(partes)
     return [p / soma for p in partes]
+
+
+def _suavizar(p: float) -> float:
+    """Começa e termina devagar."""
+    return p * p * (3 - 2 * p)
 
 
 def _traco(cor: str, largura: float, opacidade: float = 1, redondo: bool = False):
@@ -80,7 +101,7 @@ def _estrela(x: float, y: float, r: float, paint: ft.Paint) -> cv.Path:
 
 
 class Medidor(ft.GestureDetector):
-    """Desenha a 40 quadros/s enquanto algo se move e dorme quando para."""
+    """Desenha a 60 quadros/s enquanto algo se move e dorme quando para."""
 
     def __init__(self, estilo: Estilo, logo: str, quantas: int, ao_apontar):
         self.estilo = estilo
@@ -96,11 +117,15 @@ class Medidor(ft.GestureDetector):
         self._giro = 0.0
         self._lupa = 1.0
         self._ponta = 1.0
+        self._realce = [0.0] * quantas  # quanto cada fatia está destacada
+        self._foco = 0.0  # quanto as demais estão apagadas
         self._verde = 0.0
         self._inicio_feito = 0.0
         self._particulas: list[list[float]] = []
         self._tinta = dict(estilo.cores)
         self._acordar = asyncio.Event()
+        self._usado = asyncio.Event()
+        self._ultimo_uso = time.monotonic()
         self.em_foco = asyncio.Event()
         self.em_foco.set()
         self._loop = asyncio.get_running_loop()
@@ -178,7 +203,7 @@ class Medidor(ft.GestureDetector):
                 width=LARGURA,
                 height=ALTURA,
             ),
-            hover_interval=40,
+            hover_interval=16,
             on_enter=self._passou,
             on_hover=self._passou,
             on_exit=lambda e: self.ao_apontar(-1),
@@ -187,7 +212,9 @@ class Medidor(ft.GestureDetector):
     # -------------------------------------------------------------- comandos
 
     def acordar(self):
+        self._ultimo_uso = time.monotonic()
         self._loop.call_soon_threadsafe(self._acordar.set)
+        self._loop.call_soon_threadsafe(self._usado.set)
 
     def mudar(self, modo: int, com_aviso: bool = False):
         self.modo = modo
@@ -238,7 +265,12 @@ class Medidor(ft.GestureDetector):
         fase = 0.0
         while True:
             await self.em_foco.wait()
-            fase = (fase + 1 / (RESPIROS_POR_SEGUNDO * 4)) % 1
+            fase += 1 / (RESPIROS_POR_SEGUNDO * 4)
+            if fase >= 1:  # no fim do ciclo a logo está no tamanho normal
+                fase = 0.0
+                if time.monotonic() - self._ultimo_uso > DESCANSO:
+                    self._usado.clear()
+                    await self._usado.wait()
             self.caixa_logo.scale = 1.0175 - 0.0175 * math.cos(fase * math.tau)
             self.caixa_logo.update()
             await asyncio.sleep(1 / RESPIROS_POR_SEGUNDO)
@@ -246,16 +278,18 @@ class Medidor(ft.GestureDetector):
     async def _rodar(self):
         antes = time.monotonic()
         while True:
-            agora = time.monotonic()
-            mexendo = self._avancar(min(0.06, agora - antes), agora)
-            antes = agora
-            self._desenhar(agora)
-            if mexendo:
-                await asyncio.sleep(0.025)
-            else:
-                self._acordar.clear()
-                await self._acordar.wait()
-                antes = time.monotonic()
+            with _relogio_preciso():
+                mexendo = True
+                while mexendo:
+                    self._acordar.clear()
+                    agora = time.monotonic()
+                    mexendo = self._avancar(min(0.06, agora - antes), agora)
+                    antes = agora
+                    self._desenhar(agora)
+                    gasto = time.monotonic() - agora
+                    await asyncio.sleep(max(0.001, QUADRO - gasto))
+            await self._acordar.wait()
+            antes = time.monotonic()
 
     def _avancar(self, dt: float, agora: float) -> bool:
         """Aproxima tudo do alvo. Retorna False quando não há mais movimento."""
@@ -268,6 +302,19 @@ class Medidor(ft.GestureDetector):
                 return alvo
             parado = False
             return valor + (alvo - valor) * k
+
+        def passo(valor: float, alvo: float) -> float:
+            nonlocal parado
+            if valor == alvo:
+                return alvo
+            parado = False
+            anda = dt / DESTAQUE
+            return min(alvo, valor + anda) if alvo > valor else max(alvo, valor - anda)
+
+        algum = self.apontada >= 0 and self.fatias_alvo[self.apontada] > 0
+        self._foco = passo(self._foco, float(algum))
+        for i, realce in enumerate(self._realce):
+            self._realce[i] = passo(realce, float(algum and i == self.apontada))
 
         for i, alvo in enumerate(self.fatias_alvo):
             self.fatias[i] = rumo(self.fatias[i], alvo, 0.0004)
@@ -346,19 +393,18 @@ class Medidor(ft.GestureDetector):
             )
 
         volta, ultima = 0.0, -1
-        algum = self.apontada >= 0 and self.fatias[self.apontada] > 0.002
         for i, fatia in enumerate(self.fatias):
             abertura = fatia * math.tau - FENDA
             if abertura > 0:
-                marcada = algum and i == self.apontada
+                realce = _suavizar(self._realce[i])
                 formas.append(
                     _arco(
                         volta * math.tau,
                         abertura,
                         _traco(
                             t[f"fatia{i}"],
-                            TRACO + 4 if marcada else TRACO,
-                            (0.28 if algum and not marcada else 1)
+                            TRACO + 4 * realce,
+                            (1 - 0.72 * _suavizar(self._foco) * (1 - realce))
                             * (1 - self._verde),
                         ),
                     )

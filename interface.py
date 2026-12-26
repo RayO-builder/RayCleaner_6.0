@@ -9,22 +9,27 @@ import time
 import flet as ft
 
 import limpador
+import otimizador
 from componentes import (
+    BARRA,
+    Abas,
     LARGURA_UTIL,
     VAO,
     Cartao,
     Discos,
     MenuTemas,
     Painel,
+    confirmar,
     lista_ajuda,
     suave,
 )
 from limpador import Resultado, formatar_tamanho
 from medidor import ANALISANDO, FEITO, LIMPANDO, PRONTO, Medidor, dividir
+from paginas import PaginaHistorico, PaginaOtimizar, PainelGrandes, PainelPartes
 from temas import Estilo
 
-ALTURA_JANELA = 690
-ANALISE_MINIMA = 2.2  # segundos, para a lupa não piscar na tela
+LARGURA_JANELA, ALTURA_JANELA = 522, 810
+ANALISE_MINIMA = 1.0  # segundos, para a lupa não piscar na tela
 CATEGORIA_MINIMA = 0.35
 
 
@@ -34,6 +39,8 @@ class App:
         self.admin = limpador.is_admin()
         self.estilo = Estilo(limpador.ler_tema())
         self.ocupado = False
+        self.conferindo = False  # medindo de novo depois da limpeza
+        self.aba = 0
         self.cancelar = threading.Event()
         self._saida: asyncio.Task | None = None
 
@@ -53,8 +60,9 @@ class App:
         p.window.icon = str(base / "icone.ico")
         p.window.frameless = True
         p.window.resizable = False
-        p.window.width = 460
-        p.window.height = ALTURA_JANELA
+        p.window.width = LARGURA_JANELA
+        # Em telas baixas a janela encolhe e a lista de cartões rola mais.
+        p.window.height = min(ALTURA_JANELA, limpador.altura_livre() - 12)
         p.window.on_event = self._evento_janela
         p.on_keyboard_event = self._tecla
         self._modo_claro()
@@ -66,6 +74,7 @@ class App:
     def _montar(self):
         usar = self.estilo.usar
         categorias = limpador.CATEGORIAS
+        fora = limpador.ler_partes_fora()
         self.cartoes = [
             Cartao(
                 i,
@@ -73,7 +82,9 @@ class App:
                 self.estilo,
                 cat.precisa_admin and not self.admin,
                 self._clicou,
-                self._apontou,
+                self._apontou_cartao,
+                self._escolher_partes,
+                fora.get(cat.id, frozenset()),
             )
             for i, cat in enumerate(categorias)
         ]
@@ -88,7 +99,8 @@ class App:
         self.botao = usar(
             ft.Container(
                 self.botao_texto,
-                height=46,
+                width=LARGURA_UTIL,
+                height=48,
                 border_radius=14,
                 alignment=ft.Alignment.CENTER,
                 animate=suave(300),
@@ -121,39 +133,64 @@ class App:
             on_click=lambda e: self._abrir_menu(False),
         )
 
+        self.otimizar = PaginaOtimizar(self.estilo, self.admin, self._abrir_grandes)
+        self.historico = PaginaHistorico(self.estilo)
+        self.grandes = PainelGrandes(self.estilo)
+        self.partes = PainelPartes(self.estilo, self.admin, self._escolheu_partes)
+        self.abas = Abas(
+            ["Limpeza", "Otimizar", "Histórico"], self.estilo, self._trocar_aba
+        )
+        limpeza = ft.Column(
+            [
+                self.medidor,
+                self.discos,
+                ft.Row(
+                    [
+                        self.contagem,
+                        self._link(
+                            usar(ft.Text("Detalhes", size=12), color="apagado"),
+                            lambda e: self.detalhes.abrir(True),
+                        ),
+                        self._link(self.link_todos, self._alternar_todos),
+                    ],
+                    height=36,
+                    width=LARGURA_UTIL,
+                    spacing=14,
+                ),
+                self._grupos(),
+                ft.Container(height=12),
+                self.botao,
+                ft.Container(
+                    self.situacao,
+                    alignment=ft.Alignment.CENTER,
+                    width=LARGURA_UTIL,
+                    height=18,
+                    margin=ft.Margin.only(top=6),
+                ),
+            ],
+            spacing=0,
+            expand=True,
+        )
+        self.telas = [
+            ft.Container(
+                tela,
+                left=0,
+                top=0,
+                bottom=0,
+                width=LARGURA_UTIL + BARRA,
+                animate_opacity=suave(220),
+            )
+            for tela in (limpeza, self.otimizar, self.historico)
+        ]
+        self._mostrar_tela()
         principal = ft.Container(
             ft.Column(
                 [
                     self._cabecalho(),
-                    self.medidor,
-                    self.discos,
-                    ft.Row(
-                        [
-                            self.contagem,
-                            self._link(
-                                usar(ft.Text("Detalhes", size=12), color="apagado"),
-                                lambda e: self.detalhes.abrir(True),
-                            ),
-                            self._link(self.link_todos, self._alternar_todos),
-                        ],
-                        height=26,
-                        spacing=14,
-                    ),
-                    ft.Row(
-                        self.cartoes,
-                        wrap=True,
-                        spacing=VAO,
-                        run_spacing=6 if self.discos.altura_extra else VAO,
-                        width=LARGURA_UTIL + 1,
-                    ),
-                    ft.Container(expand=True),
-                    self.botao,
-                    ft.Container(
-                        self.situacao,
-                        alignment=ft.Alignment.CENTER,
-                        height=18,
-                        margin=ft.Margin.only(top=6),
-                    ),
+                    ft.Container(height=4),
+                    self.abas,
+                    ft.Container(height=12),
+                    ft.Stack(self.telas, expand=True),
                 ],
                 spacing=0,
             ),
@@ -161,7 +198,7 @@ class App:
             top=0,
             right=0,
             bottom=0,
-            padding=ft.Padding.only(left=18, right=16, top=8, bottom=8),
+            padding=ft.Padding.only(left=18, right=4, top=8, bottom=8),
         )
         self.page.add(
             usar(
@@ -173,6 +210,8 @@ class App:
                             self.menu,
                             self.ajuda,
                             self.detalhes,
+                            self.grandes,
+                            self.partes,
                         ],
                         expand=True,
                     ),
@@ -184,6 +223,35 @@ class App:
                 bgcolor="fundo",
                 borda="borda",
             )
+        )
+
+    def _grupos(self) -> ft.Control:
+        """Cartões por grupo; a lista rola quando não cabe na janela."""
+        grupos: dict[str, list[Cartao]] = {}
+        for c in self.cartoes:
+            grupos.setdefault(c.cat.grupo, []).append(c)
+        linhas: list[ft.Control] = []
+        for nome, cartoes in grupos.items():
+            titulo = ft.Text(nome, size=12.5, weight=ft.FontWeight.W_600)
+            linhas.append(
+                ft.Container(
+                    self.estilo.usar(titulo, color="apagado"),
+                    padding=ft.Padding.only(top=12 if linhas else 0, bottom=7),
+                )
+            )
+            linhas.append(
+                ft.Row(
+                    cartoes,
+                    wrap=True,
+                    spacing=VAO,
+                    run_spacing=VAO,
+                    width=LARGURA_UTIL + 1,
+                )
+            )
+        return ft.Container(
+            ft.Column(linhas, spacing=0, expand=True, scroll=ft.ScrollMode.AUTO),
+            width=LARGURA_UTIL + BARRA,
+            expand=True,
         )
 
     def _cabecalho(self) -> ft.Control:
@@ -238,7 +306,7 @@ class App:
             botao(ft.Icons.REMOVE, "Minimizar", self._minimizar),
             botao(ft.Icons.CLOSE, "Fechar", self._fechar),
         ]
-        return ft.Row(itens, spacing=2, height=36)
+        return ft.Row(itens, spacing=2, height=36, width=LARGURA_UTIL + 2)
 
     def _link(self, texto: ft.Text, acao) -> ft.Container:
         return ft.Container(
@@ -247,6 +315,45 @@ class App:
             border_radius=6,
             padding=ft.Padding.symmetric(horizontal=4, vertical=4),
         )
+
+    # ---------------------------------------------------------------- abas
+
+    def _mostrar_tela(self):
+        for i, tela in enumerate(self.telas):
+            tela.opacity = 1 if i == self.aba else 0
+            tela.ignore_interactions = i != self.aba
+
+    async def _trocar_aba(self, indice: int):
+        self.aba = indice
+        self.abas.acender(indice)
+        self._mostrar_tela()
+        self.page.update()
+        if indice:
+            await (self.otimizar if indice == 1 else self.historico).abrir()
+
+    def _abrir_grandes(self, e):
+        self.grandes.abrir(True)
+
+    def _escolher_partes(self, cartao: Cartao):
+        if not self.ocupado:
+            self._partes_antes = cartao.fora
+            self.partes.escolher(cartao)
+
+    def _escolheu_partes(self, cartao: Cartao):
+        if cartao.fora != self._partes_antes:
+            self.page.run_task(self._medir_de_novo, cartao)
+
+    async def _medir_de_novo(self, cartao: Cartao):
+        if self.ocupado:
+            return
+        self.ocupado = True
+        try:
+            limpador.salvar_partes_fora({c.cat.id: c.fora for c in self.cartoes})
+            await self._medir(cartao)
+        finally:
+            self.ocupado = False
+        self._voltar_ao_pronto()
+        self.page.update()
 
     # -------------------------------------------------------------- começo
 
@@ -279,15 +386,22 @@ class App:
 
     async def _medir_todos(self):
         for c in self.cartoes:
-            try:
-                res = await asyncio.to_thread(limpador.analisar, c.cat, self.cancelar)
-            except Exception as exc:
-                self._anotar(f"{c.cat.nome}: falha ao analisar ({exc})", "aviso")
-                continue
-            c.medir(res)
-            c.tamanho.update()
-            for aviso in res.avisos:
-                self._anotar(f"{c.cat.nome}: {aviso}", "aviso")
+            await self._medir(c)
+
+    async def _medir(self, c: Cartao):
+        try:
+            res = await asyncio.to_thread(
+                limpador.analisar, c.cat, self.cancelar, c.fora
+            )
+        except Exception as exc:
+            self._anotar(f"{c.cat.nome}: falha ao analisar ({exc})", "aviso")
+            return
+        c.medir(res)
+        c.update()
+        for aviso in res.avisos:
+            self._anotar(f"{c.cat.nome}: {aviso}", "aviso")
+        for nota in res.notas:
+            self._anotar(f"{c.cat.nome}: {nota}")
 
     # -------------------------------------------------------------- seleção
 
@@ -325,6 +439,7 @@ class App:
         self._mostrar_selecao()
 
     def _clicou(self, cartao: Cartao):
+        cartao.scale = 1
         if self.ocupado:
             return
         cartao.marcar(not cartao.marcado)
@@ -347,6 +462,11 @@ class App:
                 self.page.update()
                 await asyncio.sleep(0.045)
 
+    def _apontou_cartao(self, indice: int, entrou: bool):
+        self.cartoes[indice].apontar(entrou and not self.cartoes[indice].bloqueado)
+        self.cartoes[indice].update()
+        self._apontou(indice if entrou else -1)
+
     def _apontou(self, indice: int):
         """Destaca a fatia. A saída espera um instante: ao passar de um cartão
         para outro o mouse fica fora dos dois, e o círculo piscaria."""
@@ -356,14 +476,18 @@ class App:
         if indice >= 0:
             if self.medidor.apontada != indice:
                 self._destacar(indice)
-                self.page.update()
+                self._atualizar_textos()
         elif self.medidor.apontada >= 0:
             self._saida = self.page.run_task(self._sair)
 
     async def _sair(self):
         await asyncio.sleep(0.16)
         self._destacar(-1)
-        self.page.update()
+        self._atualizar_textos()
+
+    def _atualizar_textos(self):
+        self.medidor.legenda.update()
+        self.situacao.update()
 
     def _destacar(self, indice: int):
         if self.medidor.modo != PRONTO:
@@ -388,6 +512,8 @@ class App:
 
     async def _botao_principal(self, e):
         self.botao.scale = 1
+        if self.conferindo:
+            return
         if self.medidor.modo == LIMPANDO:
             self.cancelar.set()
             self.botao_texto.value = "Cancelando…"
@@ -404,40 +530,15 @@ class App:
         self.page.update()
 
     def _confirmar_lixeira(self):
-        cores = self.estilo.cores
         lixeira = next(c for c in self.cartoes if c.cat.id == "lixeira")
-
-        def desistir(e):
-            self.page.pop_dialog()
-
-        async def confirmar(e):
-            self.page.pop_dialog()
-            await self.limpar()
-
-        self.page.show_dialog(
-            ft.AlertDialog(
-                modal=True,
-                bgcolor=cores["cartao"],
-                title=ft.Text("Esvaziar a Lixeira?", size=17, color=cores["texto"]),
-                content=ft.Text(
-                    f"{lixeira.arquivos} item(ns), {formatar_tamanho(lixeira.bytes)}. "
-                    "Não dá para recuperar depois.",
-                    size=13,
-                    color=cores["apagado"],
-                ),
-                actions=[
-                    ft.TextButton(
-                        content=ft.Text("Cancelar", color=cores["texto"]),
-                        on_click=desistir,
-                    ),
-                    ft.TextButton(
-                        content=ft.Text(
-                            "Limpar tudo que marquei", color=cores["aviso"]
-                        ),
-                        on_click=confirmar,
-                    ),
-                ],
-            )
+        confirmar(
+            self.page,
+            self.estilo,
+            "Esvaziar a Lixeira?",
+            f"{lixeira.arquivos} item(ns), {formatar_tamanho(lixeira.bytes)}. "
+            "Não dá para recuperar depois.",
+            "Limpar tudo que marquei",
+            self.limpar,
         )
 
     async def limpar(self):
@@ -474,10 +575,17 @@ class App:
 
         cancelado = self.cancelar.is_set()
         self.cancelar.clear()
-        total = await asyncio.to_thread(limpador.somar_historico, liberado)
-        await self._medir_todos()
-        depois = await asyncio.to_thread(limpador.listar_discos)
-        self.ocupado = False
+        # Cancelar aqui interromperia só a medição e deixaria tamanhos errados.
+        self.conferindo = True
+        self._estado_botao("Conferindo…", discreto=True)
+        self.page.update()
+        try:
+            total = await asyncio.to_thread(limpador.somar_historico, liberado)
+            await self._medir_todos()
+            depois = await asyncio.to_thread(limpador.listar_discos)
+        finally:
+            self.conferindo = False
+            self.ocupado = False
 
         if cancelado:
             self._voltar_ao_pronto()
@@ -513,7 +621,9 @@ class App:
         inicial = cartao.bytes
         comeco = time.monotonic()
         tarefa = asyncio.create_task(
-            asyncio.to_thread(limpador.limpar, cartao.cat, self.cancelar, progresso)
+            asyncio.to_thread(
+                limpador.limpar, cartao.cat, self.cancelar, progresso, cartao.fora
+            )
         )
         while True:
             pronto, _ = await asyncio.wait({tarefa}, timeout=0.06)
@@ -549,6 +659,8 @@ class App:
             self._anotar(f"{nome}: parte sem permissão de acesso", "aviso")
         for aviso in res.avisos:
             self._anotar(f"{nome}: {aviso}", "aviso")
+        for nota in res.notas:
+            self._anotar(f"{nome}: {nota}")
         em_uso = f", {res.ignorados} em uso" if res.ignorados else ""
         self._anotar(
             f"{nome}: {formatar_tamanho(res.bytes)}, {res.arquivos} apagado(s){em_uso}",
@@ -597,7 +709,7 @@ class App:
             return
         if self.menu.aberto:
             self._abrir_menu(False)
-        for painel in (self.ajuda, self.detalhes):
+        for painel in (self.ajuda, self.detalhes, self.grandes, self.partes):
             if painel.aberto:
                 painel.abrir(False)
 
@@ -613,6 +725,7 @@ class App:
 
     async def _fechar(self, e):
         self.cancelar.set()
+        self.grandes.cancelar.set()
         await self.page.window.close()
 
     async def _reabrir_admin(self, e):
@@ -630,4 +743,7 @@ async def main(page: ft.Page):
 
 
 if __name__ == "__main__":
-    ft.run(main)
+    if otimizador.ARGUMENTO in sys.argv:
+        otimizador.limpeza_agendada()
+    else:
+        ft.run(main)

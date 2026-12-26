@@ -10,10 +10,12 @@ _CHAVES = (
 # Uma cor por categoria, na ordem de limpador.CATEGORIAS. Vizinhas no círculo
 # foram validadas para daltonismo; mudar a ordem exige validar de novo.
 _FATIAS_ESCURO = (
-    "#338ced #e76624 #00a888 #d28e05 #e24d8b #0aac23 #9887ef #eb6263".split()
+    "#338ced #e76624 #00a888 #9d33cf #0aac23 "
+    "#e24d8b #d28e05 #d63a4a #9887ef #915018".split()
 )
 _FATIAS_CLARO = (
-    "#257de0 #f47230 #00b894 #f2a600 #ee7fac #008a17 #6a4ce2 #ec4647".split()
+    "#257de0 #f47230 #00b894 #a9177e #008a17 "
+    "#ee7fac #f2a600 #ec4647 #6a4ce2 #824200".split()
 )
 
 

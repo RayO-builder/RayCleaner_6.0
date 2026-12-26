@@ -11,7 +11,7 @@ import unittest
 from unittest import mock
 
 import limpador
-from limpador import Alvo, Categoria
+from limpador import Alvo, Categoria, Parte
 
 MB = 1024 * 1024
 
@@ -97,6 +97,73 @@ class TesteLimpeza(unittest.TestCase):
         for p in (Path("C:\\"), Path.home(), Path.home().parent, limpador.WINDOWS):
             self.assertFalse(limpador._pasta_segura(p), p)
         self.assertTrue(limpador._pasta_segura(self.alvo))
+
+    def test_pasta_do_windows_so_com_nome_exato(self):
+        seguro = limpador._alvo_seguro
+        self.assertTrue(seguro(Alvo(limpador.WINDOWS, "MEMORY.DMP", False)))
+        self.assertFalse(seguro(Alvo(limpador.WINDOWS, "*.DMP", False)))
+        self.assertFalse(seguro(Alvo(limpador.WINDOWS, "MEMORY.DMP", True)))
+        self.assertFalse(seguro(Alvo(Path.home(), "a.txt", False)))
+
+    def test_padrao_recursivo_preserva_pastas_e_outros_arquivos(self):
+        falha = self.criar("WATCHDOG/a.dmp")
+        outro = self.criar("WATCHDOG/a.txt")
+        limpador.limpar(self.cat(padrao="*.dmp"))
+        self.assertFalse(falha.exists())
+        self.assertTrue(outro.exists())
+        self.criar("VAZIA/b.dmp")
+        limpador.limpar(self.cat(padrao="*.dmp"))
+        self.assertTrue((self.alvo / "VAZIA").is_dir())
+
+    def test_partes(self):
+        for n in "abc":
+            self.criar(f"{n}/x.bin")
+
+        def parte(n, **kw):
+            return Parte(n, n.upper(), lambda: [Alvo(self.alvo / n)], **kw)
+
+        cat = Categoria(
+            "teste",
+            "Teste",
+            "",
+            partes=(
+                parte("a"),
+                parte("b", exes=("aberto.exe",)),
+                parte("c", precisa_admin=True),
+            ),
+        )
+        with (
+            mock.patch.object(limpador, "_processos_abertos", lambda: {"aberto.exe"}),
+            mock.patch.object(limpador, "is_admin", lambda: False),
+        ):
+            res = limpador.analisar(cat)
+            self.assertEqual((res.arquivos, res.abertos), (1, ["B"]))
+            self.assertEqual(len(res.notas), 1)
+            res = limpador.limpar(cat, fora=frozenset("a"))
+            self.assertEqual(res.arquivos, 0)
+        self.assertEqual(len(list(self.alvo.rglob("*.bin"))), 3)
+
+    def test_lista_processos(self):
+        self.assertIn(Path(sys.executable).name.lower(), limpador._processos_abertos())
+
+    def test_historico(self):
+        arq = self.base / "h.json"
+        arq.write_text('{"total_bytes": 100}')  # formato da versão anterior
+        with mock.patch.object(limpador, "ARQUIVO_HISTORICO", arq):
+            self.assertEqual(limpador.ler_registros(), [])
+            limpador.somar_historico(0)
+            limpador.somar_historico(5)
+            self.assertEqual(limpador.somar_historico(7, agendada=True), 112)
+            registros = limpador.ler_registros()
+        self.assertEqual([r["bytes"] for r in registros], [7, 5])
+        self.assertTrue(registros[0]["agendada"])
+
+    def test_partes_salvas_junto_com_o_tema(self):
+        with mock.patch.object(limpador, "ARQUIVO_CONFIG", self.base / "c.json"):
+            limpador.salvar_tema("azul")
+            limpador.salvar_partes_fora({"sobras": frozenset(["teams"]), "x": frozenset()})
+            self.assertEqual(limpador.ler_partes_fora(), {"sobras": {"teams"}})
+            self.assertEqual(limpador.ler_tema(), "azul")
 
     def test_tema_salvo(self):
         arq = self.base / "cfg/config.json"

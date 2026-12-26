@@ -12,11 +12,14 @@ import subprocess
 import sys
 import threading
 import time
+import winreg
 from typing import Callable, Iterator
 
 # Arquivos temporários mais novos que isto são poupados: podem pertencer a
 # uma instalação ou programa em andamento.
 IDADE_MINIMA_TEMP = 24 * 60 * 60
+# Falhas recentes ainda podem ajudar a descobrir um defeito.
+IDADE_MINIMA_DESPEJO = 7 * 24 * 60 * 60
 
 SHERB_SILENCIOSO = 0x1 | 0x2 | 0x4  # sem confirmação, sem progresso, sem som
 
@@ -26,6 +29,7 @@ WINDOWS = Path(os.environ.get("SystemRoot", r"C:\Windows"))
 PROGRAMDATA = Path(os.environ.get("ProgramData", r"C:\ProgramData"))
 ARQUIVO_HISTORICO = LOCAL / "RayCleaner" / "historico.json"
 ARQUIVO_CONFIG = LOCAL / "RayCleaner" / "config.json"
+MAXIMO_REGISTROS = 100
 
 
 @dataclass(frozen=True)
@@ -39,13 +43,27 @@ class Alvo:
 
 
 @dataclass(frozen=True)
+class Parte:
+    """Um pedaço de uma categoria que pode ser escolhido sozinho."""
+
+    id: str
+    nome: str
+    alvos: Callable[[], list[Alvo]]
+    exes: tuple[str, ...] = ()  # abertos, impedem a limpeza
+    precisa_admin: bool = False
+
+
+@dataclass(frozen=True)
 class Categoria:
     id: str
     nome: str
     descricao: str
-    alvos: Callable[[], list[Alvo]]
+    alvos: Callable[[], list[Alvo]] = list
     marcada: bool = False
     precisa_admin: bool = False
+    partes: tuple[Parte, ...] = ()
+    grupo: str = "Sistema"
+    risco: str = "seguro"  # seguro, recria ou sem_volta
 
 
 @dataclass
@@ -55,6 +73,8 @@ class Resultado:
     ignorados: int = 0
     sem_acesso: bool = False
     avisos: list[str] = field(default_factory=list)
+    abertos: list[str] = field(default_factory=list)  # programas a fechar
+    notas: list[str] = field(default_factory=list)  # informam, não são problema
 
 
 # --------------------------------------------------------------------------
@@ -70,46 +90,113 @@ PERFIS_FIREFOX = LOCAL / "Mozilla/Firefox/Profiles"
 PASTAS_CACHE = ("Cache", "Code Cache", "GPUCache")
 
 
+class _PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("cntUsage", wintypes.DWORD),
+        ("th32ProcessID", wintypes.DWORD),
+        ("th32DefaultHeapID", ctypes.c_size_t),
+        ("th32ModuleID", wintypes.DWORD),
+        ("cntThreads", wintypes.DWORD),
+        ("th32ParentProcessID", wintypes.DWORD),
+        ("pcPriClassBase", wintypes.LONG),
+        ("dwFlags", wintypes.DWORD),
+        ("szExeFile", wintypes.WCHAR * 260),
+    ]
+
+
+# Instância própria: não mexe nas assinaturas de quem usa ctypes.windll.
+_k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+_k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+_k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+for _funcao in (_k32.Process32FirstW, _k32.Process32NextW):
+    _funcao.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+    _funcao.restype = wintypes.BOOL
+_k32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+
 def _processos_abertos() -> set[str] | None:
     """Nomes dos processos em execução, ou None se não foi possível listar."""
-    try:
-        saida = subprocess.run(
-            ["tasklist", "/FO", "CSV", "/NH"],
-            capture_output=True,
-            text=True,
-            errors="replace",
-            timeout=15,
-            check=True,
-            creationflags=subprocess.CREATE_NO_WINDOW,
-        ).stdout
-    except (OSError, subprocess.SubprocessError):
+    foto = _k32.CreateToolhelp32Snapshot(0x2, 0)
+    if foto is None or foto == ctypes.c_void_p(-1).value:
         return None
-    return {linha.split('","')[0].strip('"').lower() for linha in saida.splitlines()}
+    nomes = set()
+    try:
+        entrada = _PROCESSENTRY32W()
+        entrada.dwSize = ctypes.sizeof(entrada)
+        tem = _k32.Process32FirstW(foto, ctypes.byref(entrada))
+        while tem:
+            nomes.add(entrada.szExeFile.lower())
+            tem = _k32.Process32NextW(foto, ctypes.byref(entrada))
+    finally:
+        _k32.CloseHandle(foto)
+    return nomes or None
 
 
-def _navegadores() -> tuple[list[Alvo], list[str]]:
-    """Caches dos navegadores fechados e a lista dos que estão abertos."""
-    processos = _processos_abertos()
-    alvos: list[Alvo] = []
-    abertos: list[str] = []
+def _caches(base: Path, nivel: str = "*/") -> list[Alvo]:
+    return [Alvo(p) for c in PASTAS_CACHE for p in base.glob(f"{nivel}{c}")]
 
-    encontrados: list[tuple[str, str, list[Path]]] = []
-    for nome, (exe, base) in NAVEGADORES_CHROMIUM.items():
-        pastas = [p for c in PASTAS_CACHE for p in base.glob(f"*/{c}")]
-        encontrados.append((nome, exe, pastas))
-    encontrados.append(
-        ("Firefox", "firefox.exe", list(PERFIS_FIREFOX.glob("*/cache2")))
+
+def _chromium(nome: str) -> Parte:
+    exe, base = NAVEGADORES_CHROMIUM[nome]
+    return Parte(nome.lower(), nome, lambda: _caches(base), (exe,))
+
+
+def _teams() -> list[Alvo]:
+    novo = "MSTeams_*/LocalCache/Microsoft/MSTeams/EBWebView"
+    alvos = [a for p in (LOCAL / "Packages").glob(novo) for a in _caches(p)]
+    return alvos + _caches(ROAMING / "Microsoft/Teams", "")
+
+
+def _atualizacao_pendente() -> bool:
+    """O Windows ainda vai usar os arquivos baixados no próximo reinício."""
+    chave = (
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate"
+        r"\Auto Update\RebootRequired"
     )
+    try:
+        winreg.CloseKey(winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, chave))
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return True
 
-    for nome, exe, pastas in encontrados:
-        if not pastas:
-            continue
-        # Mexer no cache com o navegador aberto pode corrompê-lo.
-        if processos is None or exe in processos:
-            abertos.append(nome)
-        else:
-            alvos.extend(Alvo(p) for p in pastas)
-    return alvos, abertos
+
+NAVEGADORES = (
+    *map(_chromium, NAVEGADORES_CHROMIUM),
+    Parte(
+        "firefox",
+        "Firefox",
+        lambda: [Alvo(p) for p in PERFIS_FIREFOX.glob("*/cache2")],
+        ("firefox.exe",),
+    ),
+)
+SOBRAS = (
+    Parte(
+        "update",
+        "Windows Update",
+        lambda: [
+            Alvo(
+                WINDOWS / "SoftwareDistribution/Download",
+                idade_minima=IDADE_MINIMA_TEMP,
+            )
+        ],
+        ("tiworker.exe",),  # instalando uma atualização agora
+        precisa_admin=True,
+    ),
+    Parte(
+        "logs",
+        "Logs do Windows",
+        lambda: [
+            Alvo(WINDOWS / "Logs" / pasta, padrao, False, IDADE_MINIMA_TEMP)
+            for pasta in ("CBS", "DISM")
+            for padrao in ("*.log", "*.cab")
+        ],
+        precisa_admin=True,
+    ),
+    Parte("teams", "Microsoft Teams", _teams, ("ms-teams.exe", "teams.exe")),
+)
 
 
 CATEGORIAS = [
@@ -147,10 +234,17 @@ CATEGORIAS = [
         marcada=True,
     ),
     Categoria(
-        "navegadores",
-        "Cache dos navegadores",
-        "Não apaga senhas, histórico nem logins",
-        lambda: _navegadores()[0],
+        "sobras",
+        "Windows Update, logs e Teams",
+        "Downloads já usados, registros e cache",
+        partes=SOBRAS,
+    ),
+    Categoria(
+        "recentes",
+        "Itens recentes",
+        "Só os atalhos; itens fixados ficam",
+        lambda: [Alvo(ROAMING / "Microsoft/Windows/Recent", "*.lnk", False)],
+        grupo="Dia a dia",
     ),
     Categoria(
         "miniaturas",
@@ -159,12 +253,23 @@ CATEGORIAS = [
         lambda: [
             Alvo(LOCAL / "Microsoft/Windows/Explorer", "thumbcache_*.db", False)
         ],
+        grupo="Dia a dia",
+        risco="recria",
     ),
     Categoria(
-        "recentes",
-        "Itens recentes",
-        "Só os atalhos; itens fixados ficam",
-        lambda: [Alvo(ROAMING / "Microsoft/Windows/Recent", "*.lnk", False)],
+        "navegadores",
+        "Cache dos navegadores",
+        "Não apaga senhas, histórico nem logins",
+        partes=NAVEGADORES,
+        grupo="Dia a dia",
+        risco="recria",
+    ),
+    Categoria(
+        "lixeira",
+        "Lixeira",
+        "Apaga de vez, sem recuperação",
+        grupo="Dia a dia",
+        risco="sem_volta",
     ),
     Categoria(
         "prefetch",
@@ -172,12 +277,21 @@ CATEGORIAS = [
         "Pode deixar a próxima abertura mais lenta",
         lambda: [Alvo(WINDOWS / "Prefetch", "*.pf", False)],
         precisa_admin=True,
+        grupo="Avançado",
+        risco="recria",
     ),
     Categoria(
-        "lixeira",
-        "Lixeira",
-        "Apaga de vez, sem recuperação",
-        lambda: [],
+        "despejos",
+        "Despejos de falha do Windows",
+        "Só falhas com mais de 7 dias",
+        lambda: [
+            Alvo(WINDOWS / "LiveKernelReports", "*.dmp", True, IDADE_MINIMA_DESPEJO),
+            Alvo(WINDOWS / "Minidump", "*.dmp", False, IDADE_MINIMA_DESPEJO),
+            Alvo(WINDOWS, "MEMORY.DMP", False, IDADE_MINIMA_DESPEJO),
+        ],
+        precisa_admin=True,
+        grupo="Avançado",
+        risco="sem_volta",
     ),
 ]
 
@@ -185,6 +299,13 @@ CATEGORIAS = [
 # --------------------------------------------------------------------------
 # Varredura e remoção
 # --------------------------------------------------------------------------
+
+
+def _alvo_seguro(alvo: Alvo) -> bool:
+    """Numa pasta protegida só vale apontar um arquivo pelo nome exato."""
+    if not alvo.recursivo and not any(c in alvo.padrao for c in "*?["):
+        return alvo.pasta == WINDOWS or _pasta_segura(alvo.pasta)
+    return _pasta_segura(alvo.pasta)
 
 
 def _pasta_segura(pasta: Path) -> bool:
@@ -245,7 +366,8 @@ def _varrer(
             if protegidas and os.path.normcase(os.path.realpath(ent.path)) in protegidas:
                 continue
             yield from _varrer(Path(ent.path), alvo, res, protegidas, raiz=False)
-            if not _recente(info, alvo.idade_minima):
+            # Com um padrão, as pastas são do Windows: só os arquivos saem.
+            if alvo.padrao == "*" and not _recente(info, alvo.idade_minima):
                 yield ent.path, info, True
         elif Path(ent.name).match(alvo.padrao) and not _recente(
             info, alvo.idade_minima
@@ -270,27 +392,57 @@ def _apagar_arquivo(caminho: str, info: os.stat_result) -> bool:
         return False
 
 
+def partes_instaladas(cat: Categoria) -> list[Parte]:
+    return [p for p in cat.partes if any(a.pasta.is_dir() for a in p.alvos())]
+
+
+def _alvos_das_partes(
+    cat: Categoria, fora: frozenset[str], res: Resultado
+) -> list[Alvo]:
+    """Alvos liberados; o que não pode ser limpo agora vai para `res`."""
+    processos = _processos_abertos()
+    admin = is_admin()
+    alvos: list[Alvo] = []
+    for parte in cat.partes:
+        if parte.id in fora:
+            continue
+        existentes = [a for a in parte.alvos() if a.pasta.is_dir()]
+        if not existentes:
+            continue
+        if parte.precisa_admin and not admin:
+            res.notas.append(f"{parte.nome} só com administrador")
+        elif parte.id == "update" and _atualizacao_pendente():
+            res.notas.append("Windows Update espera o PC reiniciar")
+        # Mexer no cache com o programa aberto pode corrompê-lo.
+        elif parte.exes and (processos is None or processos & set(parte.exes)):
+            if parte.id == "update":
+                res.notas.append("O Windows está instalando uma atualização")
+            else:
+                res.abertos.append(parte.nome)
+        else:
+            alvos.extend(existentes)
+    if res.abertos:
+        res.avisos.append("Feche para limpar: " + ", ".join(res.abertos))
+    return alvos
+
+
 def _processar(
     cat: Categoria,
     apagar: bool,
     cancelar: threading.Event | None,
     progresso: Callable[[int], None] | None,
+    fora: frozenset[str] = frozenset(),
 ) -> Resultado:
     """Analisa ou limpa pelas mesmas regras, para a estimativa ser fiel."""
     if cat.id == "lixeira":
         return _processar_lixeira(apagar)
 
     res = Resultado()
-    if cat.id == "navegadores":
-        alvos, abertos = _navegadores()
-        if abertos:
-            res.avisos.append("Feche para limpar: " + ", ".join(abertos))
-    else:
-        alvos = cat.alvos()
+    alvos = _alvos_das_partes(cat, fora, res) if cat.partes else cat.alvos()
 
     protegidas = _pastas_protegidas()
     for alvo in alvos:
-        if not _pasta_segura(alvo.pasta):
+        if not _alvo_seguro(alvo):
             res.avisos.append(f"Pasta recusada por segurança: {alvo.pasta}")
             continue
         for caminho, info, eh_pasta in _varrer(alvo.pasta, alvo, res, protegidas):
@@ -313,18 +465,23 @@ def _processar(
     return res
 
 
-def analisar(cat: Categoria, cancelar: threading.Event | None = None) -> Resultado:
-    """Mede quanto a categoria ocupa. Não apaga nada."""
-    return _processar(cat, False, cancelar, None)
+def analisar(
+    cat: Categoria,
+    cancelar: threading.Event | None = None,
+    fora: frozenset[str] = frozenset(),
+) -> Resultado:
+    """Mede quanto a categoria ocupa. Não apaga nada. `fora` são ids de partes."""
+    return _processar(cat, False, cancelar, None, fora)
 
 
 def limpar(
     cat: Categoria,
     cancelar: threading.Event | None = None,
     progresso: Callable[[int], None] | None = None,
+    fora: frozenset[str] = frozenset(),
 ) -> Resultado:
     """Apaga a categoria. `progresso` recebe os bytes de cada arquivo tentado."""
-    return _processar(cat, True, cancelar, progresso)
+    return _processar(cat, True, cancelar, progresso, fora)
 
 
 # --------------------------------------------------------------------------
@@ -424,6 +581,15 @@ def listar_discos() -> list[Disco]:
 # --------------------------------------------------------------------------
 
 
+def altura_livre() -> int:
+    """Altura da tela sem a barra de tarefas, já descontado o zoom do Windows."""
+    area = wintypes.RECT()
+    user32 = ctypes.windll.user32
+    if not user32.SystemParametersInfoW(0x30, 0, ctypes.byref(area), 0):
+        return 10_000  # sem a medida, fica o tamanho padrão
+    return int((area.bottom - area.top) * 96 / (user32.GetDpiForSystem() or 96))
+
+
 def is_admin() -> bool:
     try:
         return bool(ctypes.windll.shell32.IsUserAnAdmin())
@@ -474,10 +640,43 @@ def total_historico() -> int:
     return max(0, total) if isinstance(total, int) else 0
 
 
-def somar_historico(bytes_liberados: int) -> int:
-    total = total_historico() + bytes_liberados
-    _gravar_json(ARQUIVO_HISTORICO, {"total_bytes": total})
+def ler_registros() -> list[dict]:
+    """Limpezas anteriores, da mais nova para a mais antiga."""
+    lista = _ler_json(ARQUIVO_HISTORICO).get("registros", [])
+    if not isinstance(lista, list):
+        return []
+    validos = [
+        r
+        for r in lista
+        if isinstance(r, dict)
+        and isinstance(r.get("quando"), (int, float))
+        and isinstance(r.get("bytes"), int)
+    ]
+    return validos[::-1]
+
+
+def somar_historico(bytes_liberados: int, agendada: bool = False) -> int:
+    total = total_historico()
+    if bytes_liberados <= 0:
+        return total
+    total += bytes_liberados
+    novo = {"quando": time.time(), "bytes": bytes_liberados, "agendada": agendada}
+    registros = [*ler_registros()[::-1], novo][-MAXIMO_REGISTROS:]
+    _gravar_json(ARQUIVO_HISTORICO, {"total_bytes": total, "registros": registros})
     return total
+
+
+def ler_partes_fora() -> dict[str, frozenset[str]]:
+    """Partes que o usuário desmarcou, por categoria."""
+    dados = _ler_json(ARQUIVO_CONFIG).get("partes_fora", {})
+    if not isinstance(dados, dict):
+        return {}
+    return {k: frozenset(map(str, v)) for k, v in dados.items() if isinstance(v, list)}
+
+
+def salvar_partes_fora(partes: dict[str, frozenset[str]]) -> None:
+    dados = {k: sorted(v) for k, v in partes.items() if v}
+    _gravar_json(ARQUIVO_CONFIG, _ler_json(ARQUIVO_CONFIG) | {"partes_fora": dados})
 
 
 def formatar_tamanho(n: float) -> str:

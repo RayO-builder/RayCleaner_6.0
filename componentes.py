@@ -8,15 +8,45 @@ import flet as ft
 from limpador import Categoria, Disco, Resultado, formatar_tamanho
 from temas import AMOSTRAS, NOMES, Estilo
 
-LARGURA_UTIL = 422
-VAO = 7
+LARGURA_UTIL = 484
+VAO = 10
+BARRA = 14  # espaço à direita para a barra de rolagem não cobrir os cartões
 LARGURA_CARTAO = (LARGURA_UTIL - VAO) / 2
-ALTURA_CARTAO = 48
-ALTURA_DISCO = 64
+ALTURA_CARTAO = 60
+ALTURA_DISCO = 70
 
 
 def suave(ms: int, curva=ft.AnimationCurve.EASE_OUT_CUBIC) -> ft.Animation:
     return ft.Animation(ms, curva)
+
+
+def confirmar(
+    page: ft.Page, estilo: Estilo, titulo: str, texto: str, acao: str, ao_confirmar
+):
+    """Pergunta antes de apagar. `ao_confirmar` é uma função async."""
+    cores = estilo.cores
+
+    async def sim(e):
+        page.pop_dialog()
+        await ao_confirmar()
+
+    page.show_dialog(
+        ft.AlertDialog(
+            modal=True,
+            bgcolor=cores["cartao"],
+            title=ft.Text(titulo, size=17, color=cores["texto"]),
+            content=ft.Text(texto, size=13.5, color=cores["apagado"]),
+            actions=[
+                ft.TextButton(
+                    content=ft.Text("Cancelar", color=cores["texto"]),
+                    on_click=lambda e: page.pop_dialog(),
+                ),
+                ft.TextButton(
+                    content=ft.Text(acao, color=cores["aviso"]), on_click=sim
+                ),
+            ],
+        )
+    )
 
 
 @dataclass(frozen=True)
@@ -26,6 +56,13 @@ class Info:
     ajuda: str
     cuidado: str = ""
 
+
+# Texto curto do cartão, cor e explicação para a ajuda.
+RISCOS = {
+    "seguro": ("Seguro", "ok", "não faz falta"),
+    "recria": ("Recria", "apagado", "volta sozinho quando precisar"),
+    "sem_volta": ("Sem volta", "aviso", "não dá para recuperar"),
+}
 
 INFO = {
     "temp_usuario": Info(
@@ -44,6 +81,19 @@ INFO = {
         ft.Icons.WARNING_AMBER_ROUNDED,
         "Relatórios de erro",
         "Registros criados quando um programa trava. Só servem para investigar o erro.",
+    ),
+    "sobras": Info(
+        ft.Icons.SYSTEM_UPDATE_ALT,
+        "Update e logs",
+        "Downloads do Windows Update, registros do Windows e cache do Teams. "
+        "Mensagens e login ficam. Sem administrador, limpa só o Teams.",
+    ),
+    "despejos": Info(
+        ft.Icons.BUG_REPORT_OUTLINED,
+        "Falhas do Windows",
+        "Cópias da memória salvas quando o Windows ou um driver trava. Podem ter "
+        "vários GB. As dos últimos 7 dias ficam. Precisa de administrador.",
+        "Se o PC está travando, guarde até descobrir a causa.",
     ),
     "navegadores": Info(
         ft.Icons.LANGUAGE,
@@ -90,13 +140,17 @@ class Cartao(ft.Container):
         bloqueado: bool,
         ao_clicar,
         ao_apontar,
+        ao_escolher,
+        fora: frozenset[str] = frozenset(),
     ):
+        self.fora = fora  # partes que o usuário tirou da limpeza
         self.indice = indice
         self.cat = cat
         self.info = INFO[cat.id]
         self.estilo = estilo
         self.bloqueado = bloqueado
         self.marcado = cat.marcada and not bloqueado
+        self.apontado = False
         self.bytes = 0
         self.arquivos = 0
 
@@ -124,7 +178,22 @@ class Cartao(ft.Container):
             ft.Icon(self.info.icone, size=20, animate_opacity=suave(400)),
             color=f"fatia{indice}",
         )
-        self.tamanho = estilo.usar(ft.Text("…", size=11.5, no_wrap=True), color="apagado")
+        self.tamanho = estilo.usar(ft.Text("…", size=12.5, no_wrap=True), color="apagado")
+        risco, cor, _ = RISCOS[cat.risco]
+        self.selo = estilo.usar(ft.Text(risco, size=11.5, no_wrap=True), color=cor)
+        ajustar = estilo.usar(
+            ft.IconButton(
+                ft.Icons.TUNE,
+                icon_size=16,
+                width=26,
+                height=30,
+                padding=0,
+                tooltip="Escolher o que limpar",
+                visible=bool(cat.partes),
+                on_click=lambda e: ao_escolher(self),
+            ),
+            icon_color="apagado",
+        )
         self.disco = estilo.usar(
             ft.Container(
                 width=20,
@@ -160,16 +229,17 @@ class Cartao(ft.Container):
                                     [
                                         estilo.usar(
                                             ft.Text(
-                                                self.info.curto, size=12.5, no_wrap=True
+                                                self.info.curto, size=13.5, no_wrap=True
                                             ),
                                             color="texto",
                                         ),
-                                        self.tamanho,
+                                        ft.Row([self.tamanho, self.selo], spacing=7),
                                     ],
                                     spacing=0,
                                     expand=True,
                                     alignment=ft.MainAxisAlignment.CENTER,
                                 ),
+                                ajustar,
                                 ft.Stack(
                                     [aro, self.disco, self.visto],
                                     width=20,
@@ -178,11 +248,11 @@ class Cartao(ft.Container):
                                     clip_behavior=ft.ClipBehavior.NONE,
                                 ),
                             ],
-                            spacing=10,
+                            spacing=8,
                         ),
                         width=LARGURA_CARTAO - 2,
                         height=ALTURA_CARTAO - 2,
-                        padding=ft.Padding.symmetric(horizontal=12),
+                        padding=ft.Padding.symmetric(horizontal=11),
                     ),
                 ],
                 clip_behavior=ft.ClipBehavior.HARD_EDGE,
@@ -194,12 +264,13 @@ class Cartao(ft.Container):
             animate=suave(450),
             animate_opacity=suave(450),
             animate_offset=suave(500),
+            animate_scale=suave(350),
             opacity=0,
             offset=ft.Offset(0, 0.4),
             on_tap_down=None if bloqueado else self._tocou,
             on_click=None if bloqueado else lambda e: ao_clicar(self),
             on_hover=lambda e: ao_apontar(
-                self.indice if str(e.data).lower() == "true" else -1
+                self.indice, str(e.data).lower() == "true"
             ),
         )
         estilo.usar(self, bgcolor="cartao")
@@ -215,7 +286,14 @@ class Cartao(ft.Container):
     def _tocou(self, e: ft.TapEvent):
         if e.local_position is not None:
             self._centrar_onda(e.local_position.x, e.local_position.y)
-            self.onda.update()
+        self.scale = 0.97
+        self.update()
+
+    def apontar(self, valor: bool):
+        self.apontado = valor
+        if not valor:
+            self.scale = 1  # o clique pode ter sido solto fora do cartão
+        self._pintar()
 
     def marcar(self, valor: bool):
         if not self.bloqueado:
@@ -229,7 +307,8 @@ class Cartao(ft.Container):
         self.visto.scale = 1 if m else 0.3
         self.visto.opacity = 1 if m else 0
         self.icone.opacity = 1 if m else 0.6
-        self.estilo.usar(self, borda="selecao" if m else "linha")
+        borda = "selecao" if m else "contorno" if self.apontado else "linha"
+        self.estilo.usar(self, borda=borda)
 
     def aparecer(self):
         self.opacity = 0.55 if self.bloqueado else 1
@@ -237,9 +316,18 @@ class Cartao(ft.Container):
 
     def medir(self, res: Resultado):
         self.bytes, self.arquivos = res.bytes, res.arquivos
-        self.tamanho.value = (
-            "Só administrador" if self.bloqueado else formatar_tamanho(res.bytes)
-        )
+        texto, cor = formatar_tamanho(res.bytes), "apagado"
+        fechar = bool(res.abertos) and not res.bytes
+        if self.bloqueado:
+            texto = f"{texto} · admin" if res.bytes else "Só administrador"
+        elif fechar:
+            n = len(res.abertos)
+            nome = res.abertos[0].removeprefix("Microsoft ")
+            texto = f"Feche o {nome}" if n == 1 else f"Feche {n} programas"
+            cor = "aviso"
+        self.tamanho.value = texto
+        self.estilo.usar(self.tamanho, color=cor)
+        self.selo.visible = not (self.bloqueado or fechar)
 
     def preencher(self, fracao: float):
         self.andamento.width = LARGURA_CARTAO * fracao
@@ -257,7 +345,7 @@ class CartaoDisco(ft.Container):
         self.ganho = estilo.usar(
             ft.Text("", size=12, opacity=0, animate_opacity=suave(500)), color="ok"
         )
-        self.linha = estilo.usar(ft.Text("", size=11.5, no_wrap=True), color="apagado")
+        self.linha = estilo.usar(ft.Text("", size=12, no_wrap=True), color="apagado")
         self.usado = estilo.usar(
             ft.Container(width=0, height=5, animate=suave(1100)), bgcolor="destaque"
         )
@@ -302,7 +390,7 @@ class CartaoDisco(ft.Container):
             width=largura,
             height=ALTURA_DISCO,
             border_radius=14,
-            padding=ft.Padding.only(left=12, right=12, top=7),
+            padding=ft.Padding.only(left=12, right=12, top=9),
             animate=suave(600),
         )
         estilo.usar(self, bgcolor="cartao", borda="linha")
@@ -428,22 +516,21 @@ class Discos(ft.Column):
 class Painel(ft.Container):
     """Tela que sobe por cima da janela (ajuda e detalhes)."""
 
-    def __init__(self, titulo: str, conteudo: ft.Control, estilo: Estilo):
+    def __init__(
+        self, titulo: str, conteudo: ft.Control, estilo: Estilo, ao_fechar=None
+    ):
         self.aberto = False
+        self.ao_fechar = ao_fechar
+        self.titulo = estilo.usar(
+            ft.Text(titulo, size=15, weight=ft.FontWeight.W_600, expand=True),
+            color="texto",
+        )
         super().__init__(
             content=ft.Column(
                 [
                     ft.Row(
                         [
-                            estilo.usar(
-                                ft.Text(
-                                    titulo,
-                                    size=14,
-                                    weight=ft.FontWeight.W_600,
-                                    expand=True,
-                                ),
-                                color="texto",
-                            ),
+                            self.titulo,
                             estilo.usar(
                                 ft.IconButton(
                                     ft.Icons.CLOSE,
@@ -483,20 +570,66 @@ class Painel(ft.Container):
         self.offset = ft.Offset(0, 0 if valor else 0.04)
         self.ignore_interactions = not valor
         self.update()
+        if not valor and self.ao_fechar is not None:
+            self.ao_fechar()
+
+
+class Abas(ft.Container):
+    def __init__(self, nomes: list[str], estilo: Estilo, ao_trocar):
+        self.estilo = estilo
+        self.itens = []
+        for i, nome in enumerate(nomes):
+            texto = ft.Text(nome, size=13, weight=ft.FontWeight.W_600)
+            self.itens.append(
+                (
+                    ft.Container(
+                        texto,
+                        expand=True,
+                        height=30,
+                        border_radius=9,
+                        alignment=ft.Alignment.CENTER,
+                        animate=suave(250),
+                        on_click=lambda e, i=i: self.page.run_task(ao_trocar, i),
+                    ),
+                    texto,
+                )
+            )
+        super().__init__(
+            ft.Row([c for c, _ in self.itens], spacing=3),
+            width=LARGURA_UTIL,
+            height=38,
+            padding=3,
+            border_radius=12,
+        )
+        estilo.usar(self, bgcolor="cartao", borda="linha")
+        self.acender(0)
+
+    def acender(self, indice: int):
+        for i, (caixa, texto) in enumerate(self.itens):
+            self.estilo.usar(caixa, bgcolor="ativo" if i == indice else "cartao")
+            self.estilo.usar(texto, color="texto" if i == indice else "apagado")
 
 
 def lista_ajuda(categorias: list[Categoria], estilo: Estilo) -> ft.Control:
-    itens = []
+    itens = [
+        estilo.usar(
+            ft.Text(
+                "\n".join(f"{nome}: {texto}." for nome, _, texto in RISCOS.values()),
+                size=12.5,
+            ),
+            color="apagado",
+        )
+    ]
     for i, cat in enumerate(categorias):
         info = INFO[cat.id]
         textos = [
             estilo.usar(
-                ft.Text(cat.nome, size=13, weight=ft.FontWeight.W_600), color="texto"
+                ft.Text(cat.nome, size=13.5, weight=ft.FontWeight.W_600), color="texto"
             ),
-            estilo.usar(ft.Text(info.ajuda, size=11.5), color="apagado"),
+            estilo.usar(ft.Text(info.ajuda, size=12.5), color="apagado"),
         ]
         if info.cuidado:
-            textos.append(estilo.usar(ft.Text(info.cuidado, size=11.5), color="aviso"))
+            textos.append(estilo.usar(ft.Text(info.cuidado, size=12.5), color="aviso"))
         itens.append(
             estilo.usar(
                 ft.Container(
