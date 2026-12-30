@@ -76,10 +76,12 @@ O **RayCleaner 6.0** é a maior evolução do projeto até agora. Ele analisa o 
 
 ## Aviso do Windows Defender / SmartScreen
 
-Ao abrir o executável `.exe` baixado na aba **Releases**, o **Microsoft Defender SmartScreen** pode exibir um aviso dizendo que o Windows protegeu o computador.
+Ao abrir o aplicativo baixado na aba **Releases**, o **Microsoft Defender SmartScreen** pode exibir um aviso dizendo que o Windows protegeu o computador.
 
 - Isso ocorre porque o binário é distribuído de forma independente, sem certificado pago de assinatura digital (*Code Signing*) e sem histórico de downloads no Windows.
 - O código-fonte completo do projeto está aberto neste repositório, permitindo que você inspecione exatamente o que é executado ou compile o app por conta própria.
+- Desde a versão 6.0.3, o app não baixa nada ao abrir e não se descompacta na pasta temporária, dois comportamentos que antivírus costumam estranhar.
+- Se o seu antivírus acusar o app, não desligue a proteção: abra uma *issue* com o nome do antivírus e da ameaça mostrada.
 - Caso confie na origem, clique em **Mais informações** e depois em **Executar assim mesmo**.
 
 ---
@@ -91,9 +93,10 @@ Você pode usar o aplicativo de duas formas: através do arquivo executável pro
 ### Opção 1: Executável Pronto (Recomendado)
 
 1. Acesse a aba **Releases** no lado direito do repositório.
-2. Baixe o arquivo `RayCleaner6.exe` da versão mais recente.
-3. Caso apareça o aviso do SmartScreen, clique em **Mais informações** e em **Executar assim mesmo**.
-4. Para limpar também os temporários do sistema, o Prefetch, o Windows Update e as falhas do Windows, clique em **Virar administrador** no topo da janela.
+2. Baixe o arquivo `RayCleaner6.zip` da versão mais recente.
+3. Clique nele com o botão direito, escolha **Extrair Tudo** e abra o `RayCleaner6.exe` da pasta extraída. Não abra de dentro do `.zip` nem separe o `.exe` da pasta `_internal`.
+4. Caso apareça o aviso do SmartScreen, clique em **Mais informações** e em **Executar assim mesmo**.
+5. Para limpar também os temporários do sistema, o Prefetch, o Windows Update e as falhas do Windows, clique em **Virar administrador** no topo da janela.
 
 ---
 
@@ -116,7 +119,7 @@ Caso prefira rodar o projeto diretamente pelo Python:
    python interface.py
    ```
 
-Para rodar os testes, use `python -m unittest`. Para gerar o executável, instale o PyInstaller (`pip install pyinstaller`) e use `python -m PyInstaller RayCleaner6.spec`.
+Para rodar os testes, use `python -m unittest`. Para gerar o executável, instale o PyInstaller (`pip install pyinstaller`) e use `python -m PyInstaller RayCleaner6.spec`. O app pronto fica em `dist/RayCleaner6`.
 
 ---
 

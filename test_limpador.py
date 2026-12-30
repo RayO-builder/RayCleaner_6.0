@@ -63,6 +63,16 @@ class TesteLimpeza(unittest.TestCase):
             limpador.limpar(self.cat())
         self.assertEqual(list(self.alvo.rglob("*.dll")), [proprio])
 
+    def test_nao_apaga_a_pasta_onde_o_app_foi_extraido(self):
+        exe = self.criar("RayCleaner6/RayCleaner6.exe")
+        dll = self.criar("RayCleaner6/_internal/python.dll")
+        with (
+            mock.patch.object(sys, "_MEIPASS", str(dll.parent), create=True),
+            mock.patch.object(sys, "executable", str(exe)),
+        ):
+            limpador.limpar(self.cat())
+        self.assertTrue(exe.exists() and dll.exists())
+
     def test_nao_segue_juncoes(self):
         fora = self.base / "fora"
         fora.mkdir()

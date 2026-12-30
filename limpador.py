@@ -322,9 +322,12 @@ def _pasta_segura(pasta: Path) -> bool:
 
 
 def _pastas_protegidas() -> set[str]:
-    """O .exe do PyInstaller roda de dentro do %TEMP%; não pode se apagar."""
+    """Se o app foi extraído dentro do %TEMP%, ele não pode se apagar."""
     meipass = getattr(sys, "_MEIPASS", None)
-    return {os.path.normcase(os.path.realpath(meipass))} if meipass else set()
+    if not meipass:
+        return set()
+    pastas = (meipass, os.path.dirname(sys.executable))
+    return {os.path.normcase(os.path.realpath(p)) for p in pastas}
 
 
 def _recente(info: os.stat_result, idade_minima: int) -> bool:

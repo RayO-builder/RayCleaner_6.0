@@ -1,6 +1,7 @@
 """Janela principal do RayCleaner 6.0."""
 
 import asyncio
+import os
 from pathlib import Path
 import sys
 import threading
@@ -746,4 +747,7 @@ if __name__ == "__main__":
     if otimizador.ARGUMENTO in sys.argv:
         otimizador.limpeza_agendada()
     else:
+        if getattr(sys, "frozen", False):
+            # Usa a janela que vem no pacote, em vez de baixar uma.
+            os.environ["FLET_VIEW_PATH"] = str(Path(sys._MEIPASS) / "janela")
         ft.run(main)
